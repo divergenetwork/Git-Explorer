@@ -59,7 +59,7 @@ fn all() -> Vec<Tool> {
         tool::<Nothing>(NAMES[1], "Get what the remote has now, and move your branches to it. Until then, nothing moves."),
         tool::<Git>(
             NAMES[2],
-            "Run git on the repository. It can be read and not changed. `switch` and `checkout` go to one branch, tag or commit. Also run: annotate, blame, branch, cat-file, cherry, count-objects, describe, diff, diff-index, diff-tree, for-each-ref, grep, log, ls-files, ls-tree, merge-base, name-rev, range-diff, reflog, remote, rev-list, rev-parse, shortlog, show, show-branch, show-ref, status, tag, var, whatchanged. No shell reads the arguments: there are no pipes, quotes or globs but git's own. Long output is cut in its middle.",
+            "Run git on the repository. It can be read and not changed. `switch` and `checkout` go to one branch, tag or commit. Also run: annotate, blame, branch, cat-file, cherry, count-objects, describe, diff, diff-index, diff-tree, for-each-ref, grep, log, ls-files, ls-tree, merge-base, name-rev, reflog, remote, rev-list, rev-parse, shortlog, show, show-branch, show-ref, status, tag, var, whatchanged. No shell reads the arguments: there are no pipes, quotes or globs but git's own. Long output is cut in its middle.",
         ),
     ]
 }

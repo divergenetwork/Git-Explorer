@@ -13,8 +13,8 @@
 //!   how git is set up to run another program.
 
 /// The commands that read.
-pub const READS: [&str; 30] = [
-    "annotate", "blame", "branch", "cat-file", "cherry", "count-objects", "describe", "diff", "diff-index", "diff-tree", "for-each-ref", "grep", "log", "ls-files", "ls-tree", "merge-base", "name-rev", "range-diff", "reflog", "remote", "rev-list",
+pub const READS: [&str; 29] = [
+    "annotate", "blame", "branch", "cat-file", "cherry", "count-objects", "describe", "diff", "diff-index", "diff-tree", "for-each-ref", "grep", "log", "ls-files", "ls-tree", "merge-base", "name-rev", "reflog", "remote", "rev-list",
     "rev-parse", "shortlog", "show", "show-branch", "show-ref", "status", "tag", "var", "whatchanged",
 ];
 

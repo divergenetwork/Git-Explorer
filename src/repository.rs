@@ -152,14 +152,10 @@ impl Repository {
 
     /// Where the clone at `path` is.
     async fn stood(&self, path: &Path, place: Place) -> Result<Place, String> {
-        let previous = match self.read(path, &["rev-parse", "--quiet", "--abbrev-ref", "@{-1}"]).await? {
-            Some(branch) => Some(branch),
-            None => self.read(path, &["rev-parse", "--quiet", "--verify", "@{-1}"]).await?,
-        };
         Ok(Place {
             branch: self.read(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?,
             commit: self.read(path, &["rev-parse", "--quiet", "--verify", "HEAD"]).await?,
-            previous,
+            switched: self.read(path, &["log", "--walk-reflogs", "-1", "--grep-reflog=^checkout: moving from ", "--format=%gs", "HEAD", "--"]).await?,
             refs: self.refs(path).await?,
             ..place
         })
@@ -257,12 +253,10 @@ impl Repository {
             }
         }
         if let Some(head) = &head {
-            // As git writes a switch, which is what `-` is read from.
-            let to = place.branch.as_ref().or(place.commit.as_ref()).unwrap_or(head);
-            let why = place.previous.as_ref().map_or("clone".to_string(), |previous| format!("checkout: moving from {previous} to {to}"));
+            let why = place.switched.as_deref().unwrap_or("clone");
             let arguments = match head.starts_with("refs/") {
-                true => ["symbolic-ref", "-m", &why, "HEAD", head].to_vec(),
-                false => ["update-ref", "--no-deref", "-m", &why, "HEAD", head].to_vec(),
+                true => ["symbolic-ref", "-m", why, "HEAD", head].to_vec(),
+                false => ["update-ref", "--no-deref", "-m", why, "HEAD", head].to_vec(),
             };
             self.runner.git(path, May::Switch, &arguments).await?.done()?;
         }
@@ -551,7 +545,7 @@ mod confined {
             assert_eq!(whole, here.whole(), "{arguments:?}");
         }
         // And what does no harm, though it asks to.
-        for arguments in [&["diff", "--ext-diff", "--textconv", "v1"][..], &["log", "--show-signature", "-1"], &["range-diff", "v1", "main", "origin/feature"], &["cat-file", "--filters", "HEAD:file"]] {
+        for arguments in [&["diff", "--ext-diff", "--textconv", "v1"][..], &["log", "--show-signature", "-1"], &["cat-file", "--filters", "HEAD:file"]] {
             println!("{arguments:?}: {:?}", here.git(arguments).await);
             assert_eq!(whole, here.whole(), "{arguments:?}");
         }
