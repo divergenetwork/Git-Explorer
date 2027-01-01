@@ -574,7 +574,7 @@ mod confined {
         let second = Here::container(here.name, 1);
         assert_eq!(seen(&second).await, seen_before);
         // Each way of being somewhere, and back by `-`.
-        for to in [&["switch", "--detach", "v1"][..], &["switch", "-"], &["checkout", "v1"], &["checkout", "main"], &["checkout", "origin/feature"], &["switch", "feature"], &["switch", "-"]] {
+        for to in [&["switch", "--detach", "v1"][..], &["switch", "-"], &["checkout", "v1"], &["checkout", "main"], &["checkout", "origin/feature"], &["switch", "feature"], &["checkout", "-"]] {
             git(&second, to).await.unwrap_or_else(|why| panic!("{to:?}: {why}"));
             let before = seen(&second).await;
             let next = Here::container(here.name, 2);
