@@ -205,7 +205,7 @@ pub fn ordered(clone: &Path, may: May<'_>, arguments: &[&str]) -> Order {
     let mut count = settings.len();
     let fetches = match may {
         May::Fetch { port, authorization } => {
-            read.extend(["/etc/ssl", "/etc/resolv.conf", "/etc/hosts"].map(PathBuf::from));
+            read.extend(["/etc/ssl", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"].map(PathBuf::from));
             if authorization.is_some() {
                 // Its value is the launcher's own environment's.
                 environment.push((format!("GIT_CONFIG_KEY_{count}"), "http.extraHeader".to_string()));

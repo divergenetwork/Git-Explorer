@@ -23,7 +23,7 @@
 //!    seccomp refuses every socket but a Unix one, and no other descriptor
 //!    is open. Where the kernel can, Landlock refuses every port besides,
 //!    from Linux 6.7 for TCP. An order that fetches reaches the one port it
-//!    names, where the kernel can hold it to one, and git speaks nothing
+//!    names, and asks for the names of hosts, where the kernel can hold it to one, and git speaks nothing
 //!    there but TLS, which the proxy does not.
 //! 3. **No other process**, but for an order that fetches, which git does
 //!    by several. seccomp refuses it to start a process or a thread.
@@ -109,6 +109,9 @@ mod linux {
 
     /// The one device anything may write to: it keeps nothing.
     const WRITTEN: [&str; 1] = ["/dev/null"];
+
+    /// Where the name of a host is asked for.
+    const DNS: u16 = 53;
 
     /// How many descriptors git may have open.
     const OPEN: u64 = 1024;
@@ -265,7 +268,11 @@ mod linux {
         // this kernel knows them, and then given where it is given.
         let abi = ABI::V10;
         let reading = AccessFs::ReadFile | AccessFs::ReadDir;
-        let ports = order.fetches.iter().map(|port| Ok::<_, landlock::RulesetError>(NetPort::new(*port, AccessNet::ConnectTcp)));
+        // Where it fetches from, and the names of hosts: those are asked for
+        // over UDP, from any port of its own, and over TCP where they are
+        // long. Which of a host's addresses can be reached is found by a UDP
+        // socket that sends nothing.
+        let ports = order.fetches.iter().flat_map(|port| [(*port, AccessNet::ConnectTcp | AccessNet::ConnectSendUdp), (DNS, AccessNet::ConnectTcp | AccessNet::ConnectSendUdp), (0, AccessNet::BindUdp.into())]).map(|(port, access)| Ok::<_, landlock::RulesetError>(NetPort::new(port, access)));
         let status = landlock::Ruleset::default()
             .handle_access(AccessFs::from_all(abi))
             .map_err(failed)?
