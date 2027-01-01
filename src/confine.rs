@@ -39,7 +39,8 @@
 //! 6. **Only the files it is given.** Landlock lets it read what the order
 //!    names to read, and change what it names to write, and nothing else in
 //!    the container. An order that names nothing to write changes no file
-//!    anywhere.
+//!    anywhere. Landlock has no say over a file's times, rights, owner and
+//!    attributes, so there seccomp refuses to change any.
 //! 7. **Only the kernel it needs.** seccomp refuses what makes a
 //!    namespace or a mount, what reads another process, what loads a
 //!    program into the kernel, and what keeps memory or messages that are
@@ -326,7 +327,9 @@ mod linux {
     /// Rule 7: the filters, each put on after the one before it.
     /// Where it `starts` processes they let it, and where it `fetches` they let
     /// it open a socket.
-    fn refusals(starts: bool, fetches: bool) -> Result<Vec<BpfProgram>, String> {
+    /// Where it `writes` nothing, they refuse what changes a file without
+    /// opening it: rule 6.
+    fn refusals(writes: bool, starts: bool, fetches: bool) -> Result<Vec<BpfProgram>, String> {
         let architecture: TargetArch = std::env::consts::ARCH.try_into().map_err(|error| format!("seccomp is not known for this processor: {error}"))?;
         // What is refused outright: what makes a namespace or a mount,
         // what reaches another process, the kernel's keys or its tracing.
@@ -407,9 +410,36 @@ mod linux {
             #[cfg(target_arch = "x86_64")]
             refused.extend([libc::SYS_fork, libc::SYS_vfork]);
         }
+        if !writes {
+            refused.extend([
+                libc::SYS_fchmod,
+                libc::SYS_fchmodat,
+                libc::SYS_fchown,
+                libc::SYS_fchownat,
+                libc::SYS_utimensat,
+                libc::SYS_setxattr,
+                libc::SYS_lsetxattr,
+                libc::SYS_fsetxattr,
+                libc::SYS_removexattr,
+                libc::SYS_lremovexattr,
+                libc::SYS_fremovexattr,
+                // `fchmodat2`, `setxattrat`, `removexattrat` and
+                // `file_setattr`, as above.
+                452,
+                463,
+                466,
+                469,
+            ]);
+            #[cfg(target_arch = "x86_64")]
+            refused.extend([libc::SYS_chmod, libc::SYS_chown, libc::SYS_lchown, libc::SYS_utime, libc::SYS_utimes, libc::SYS_futimesat]);
+        }
         let mut rules: BTreeMap<i64, Vec<SeccompRule>> = refused.into_iter().map(|call| (call, Vec::new())).collect();
         // Rule 8: what ends it when the launcher is gone is not taken off.
         rules.insert(libc::SYS_prctl, vec![when(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, libc::PR_SET_PDEATHSIG as u64)?]);
+        if !writes {
+            // `FS_IOC_SETFLAGS` and `FS_IOC_FSSETXATTR`.
+            rules.insert(libc::SYS_ioctl, [0x4008_6602, 0x401c_5820].into_iter().map(|what| when(1, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, what)).collect::<Result<_, _>>()?);
+        }
         // A process it may start is in no namespace of its own.
         if starts {
             let spaces = [libc::CLONE_NEWNS, libc::CLONE_NEWCGROUP, libc::CLONE_NEWUTS, libc::CLONE_NEWIPC, libc::CLONE_NEWUSER, libc::CLONE_NEWPID, libc::CLONE_NEWNET].map(|space| space as u32 as u64);
@@ -504,7 +534,7 @@ mod linux {
         }
         drop(living);
         // Rule 7, last: what it refuses is what was needed above.
-        for filter in refusals(order.starts, order.fetches.is_some())? {
+        for filter in refusals(!order.write.is_empty(), order.starts, order.fetches.is_some())? {
             seccompiler::apply_filter(&filter).map_err(|error| format!("seccomp could not be put on: {error}"))?;
         }
         let secret = order.secret.iter().filter_map(|name| Some((name, std::env::var_os(name)?)));

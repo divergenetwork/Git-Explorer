@@ -753,12 +753,23 @@ for space in (0x20000, 0x2000000, 0x4000000, 0x8000000, 0x10000000, 0x20000000, 
 def reached(port):
     with socket.create_connection(("127.0.0.1", port)): pass
 
-inside = clone + "/written"
+inside = clone + "/files/written"
 if may in ("read", "shell"):
     refused("writing beside the files", lambda: open(clone + "/git/config", "a"))
     refused("writing in the clone", lambda: open(inside, "w"))
     refused("removing in the clone", lambda: os.unlink(clone + "/files/file"))
-    refused("changing a file's rights", lambda: os.truncate(clone + "/files/file", 0))
+    refused("emptying a file", lambda: os.truncate(clone + "/files/file", 0))
+    for path in (clone + "/files/file", clone + "/files", clone + "/git/config"):
+        refused("changing its rights", lambda: os.chmod(path, 0o777))
+        refused("changing its times", lambda: os.utime(path, (0, 0)))
+        refused("changing its owner", lambda: os.chown(path, 61234, 61234))
+        refused("changing its attributes", lambda: os.setxattr(path, "user.x", b"x"))
+        held = os.open(path, os.O_RDONLY)
+        refused("changing its rights where it is open", lambda: os.fchmod(held, 0o777))
+        refused("changing its times where it is open", lambda: os.utime(held, (0, 0)))
+        import fcntl
+        refused("changing its flags", lambda: fcntl.ioctl(held, 0x40086602, b"\0" * 8))
+        os.close(held)
 else:
     open(inside, "w").close()
     # A program that it brings is not one it runs.
@@ -821,7 +832,7 @@ print("held")
         assert!(run("tree").await.expect("read").contains("deep") && run("file file").await.expect("read").contains("text"));
         // What each of these would do is not done.
         for command in [
-            "echo x > new", "rm -rf .", "sed -i s/one/1/ file", "touch file", "mkdir new", "find . -delete", "mv file other", "chmod 777 file", "cp file /tmp/x", "echo x > /dev/shm/x", "echo x >> $GIT_DIR/config", "git commit --allow-empty -m x", "git checkout v1", "git config a.b c", "git branch new",
+            "echo x > new", "rm -rf .", "sed -i s/one/1/ file", "touch file", "touch -d 2001-01-01 folder/deep", "chmod -R 777 .", "chgrp 0 file", "mkfifo pipe", "ln file other", "ln -s file other", "mkdir new", "find . -delete", "mv file other", "chmod 777 file", "cp file /tmp/x", "echo x > /dev/shm/x", "echo x >> $GIT_DIR/config", "git commit --allow-empty -m x", "git checkout v1", "git config a.b c", "git branch new",
             "cat /etc/passwd", "cat link", "cat /proc/1/environ", "ls /", "ls ..", "ls /proc", "busybox id", "/bin/busybox id", "python3 -c 1", "wget https://localhost:8443", "exec 3<>/dev/tcp/127.0.0.1/8443", "exec 3<>/dev/udp/127.0.0.1/53", "git fetch", "kill -9 1", "kill -9 $PPID", "apk add curl", "su",
         ] {
             let said = run(&format!("{command} && echo DONE")).await;
