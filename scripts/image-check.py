@@ -33,7 +33,7 @@ def rpc(method, params, id=1):
 def call(name, failed=False, **arguments):
     began = time.monotonic()
     result = rpc("tools/call", {"name": name, "arguments": arguments})
-    assert bool(result.get("isError")) == failed, (name, arguments, result)
+    assert failed is None or bool(result.get("isError")) == failed, (name, arguments, result)
     said = result["content"][0]["text"]
     print("%s %s: %.0f ms, %d characters" % (name, arguments.get("arguments") or arguments.get("url") or "", (time.monotonic() - began) * 1000, len(said)))
     return said
@@ -74,6 +74,11 @@ if sys.argv[1] == "first":
     print(call("shell", command="grep -rhoE '^#include <[a-z/_]+\\.h>' src | sort | uniq -c | sort -rn | head -5", timeout_seconds=60))
     print(call("shell", command="find . -name '*.c' | xargs wc -l | sort -n | tail -3; tree -L 1", timeout_seconds=60))
     assert "DONE" not in call("shell", command="echo x > new && echo DONE", timeout_seconds=5)
+    # What takes all there is, is ended, and the tool is not.
+    print(call("shell", command="one=x; while true; do one=$one$one; done", timeout_seconds=60, failed=None)[-300:])
+    print(call("shell", command="f() { f | f & }; f; sleep 100", timeout_seconds=5, failed=None)[-300:])
+    print(call("shell", command="for n in $(seq 200); do tail -f /dev/zero > /dev/null & done; wait", timeout_seconds=10, failed=None)[-300:])
+    assert call("shell", command="touch README.md && echo DONE; echo still here", timeout_seconds=5).endswith("still here")
     assert "not run here" in git("commit", "-m", "x", failed=True)
 else:
     print(git("status"))
