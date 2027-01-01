@@ -37,7 +37,7 @@ pub fn asked(arguments: &[String]) -> Result<Command, String> {
         "switch" | "checkout" => switch(command, rest).map(Command::Switch),
         "git" => Err("leave `git` out: the first argument is the command, as `log`".to_string()),
         command if READS.contains(&command) => Ok(Command::Read),
-        "clone" | "fetch" | "pull" => Err(format!("`{command}` is not run here: use the `{}` tool", if command == "clone" { "clone_repository" } else { "fetch_repository" })),
+        "clone" | "fetch" | "pull" => Err(format!("`{command}` is not run here: use the `{}` tool", if command == "clone" { "clone_repository" } else { "pull_repository" })),
         option if option.starts_with('-') => Err(format!("the first argument is a command, and {option:?} is an option")),
         other => Err(format!("`{other}` is not run here. What is: switch, checkout, {}", READS.join(", "))),
     }

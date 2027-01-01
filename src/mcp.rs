@@ -15,7 +15,7 @@ use crate::clone::Clone as Repository;
 use crate::store;
 
 /// Every tool's name, in the order they are listed.
-const NAMES: [&str; 3] = ["clone_repository", "fetch_repository", "git"];
+const NAMES: [&str; 3] = ["clone_repository", "pull_repository", "git"];
 
 /// `clone_repository`'s parameters.
 #[derive(Deserialize, JsonSchema)]
@@ -55,8 +55,8 @@ struct Nothing {}
 /// Every tool.
 fn all() -> Vec<Tool> {
     vec![
-        tool::<Cloned>(NAMES[0], "Clone a git repository, in place of the one there is. It is the one the other tools work on. The credentials are kept, to fetch with, until another is cloned."),
-        tool::<Nothing>(NAMES[1], "Fetch what the remote has now, and move the branch you are on to it."),
+        tool::<Cloned>(NAMES[0], "Clone a git repository, in place of the one there is. It is the one the other tools work on. The credentials are kept, to pull with, until another is cloned."),
+        tool::<Nothing>(NAMES[1], "Get what the remote has now, and move your branches to it. Until then, nothing moves."),
         tool::<Git>(
             NAMES[2],
             "Run git on the repository. It can be read and not changed. `switch` and `checkout` go to one branch, tag or commit. Also run: annotate, blame, branch, cat-file, cherry, count-objects, describe, diff, diff-index, diff-tree, for-each-ref, grep, log, ls-files, ls-tree, merge-base, name-rev, range-diff, reflog, remote, rev-list, rev-parse, shortlog, show, show-branch, show-ref, status, tag, var, whatchanged. No shell reads the arguments: there are no pipes, quotes or globs but git's own. Long output is cut in its middle.",
@@ -82,9 +82,9 @@ async fn called(repository: &Repository, name: &str, arguments: JsonObject) -> R
             let asked: Cloned = parameters(arguments)?;
             repository.clone(&asked.url, asked.credentials.map(|Credentials { username, password }| store::Credentials { username, password })).await
         }
-        "fetch_repository" => {
+        "pull_repository" => {
             let Nothing {} = parameters(arguments)?;
-            repository.fetch().await
+            repository.pull().await
         }
         "git" => repository.git(&parameters::<Git>(arguments)?.arguments).await,
         _ => Err(format!("there is no tool named {name}")),

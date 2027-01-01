@@ -4,18 +4,19 @@
 //!
 //! 1. **There is one.** Another takes its place, once it is whole: where
 //!    it could not be cloned, the one before is there still.
-//! 2. **Where it is, is kept, and its files are not**: see
+//! 2. **It is where it was**, though its files are not kept: see
 //!    [`store`](crate::store). The first use in a container that has no
-//!    clone makes it again, and goes back to the branch and the commit it
-//!    was at. Where that cannot be, it is said.
+//!    clone makes it again, and puts back every branch and tag, the remote's
+//!    too, and what it is on. What the remote has had since is not seen until
+//!    it is pulled. What cannot be put back, since the remote has it no
+//!    longer, is said.
 //! 3. **What is cut short is made again.** A clone is not used while a run
 //!    that changes it has not ended by itself, so a run that was ended part
 //!    way leaves a clone that is not there, and rule 2 follows.
 //! 4. **A branch is what the remote has.** Nothing is committed here, so a
-//!    branch has nothing of its own: fetching moves the one it is on to the
-//!    remote's, and forgets the others, which git makes again from the
-//!    remote's when they are switched to.
+//!    branch has nothing of its own: pulling moves every one to the remote's.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -96,10 +97,14 @@ impl Clone {
         self.root.join("next")
     }
 
+    /// The port `place` is fetched from, and who it is fetched as.
+    fn from(&self, place: &Place) -> Result<(u16, Option<String>), String> {
+        Ok((address(&place.url)?.port_or_known_default().unwrap_or(443), place.credentials.as_ref().map(authorization)))
+    }
+
     /// Fetch into the clone at `path`, from and as `place` says.
     async fn fetching(&self, path: &Path, place: &Place, arguments: &[&str]) -> Result<Ran, String> {
-        let port = address(&place.url)?.port_or_known_default().unwrap_or(443);
-        let authorization = place.credentials.as_ref().map(authorization);
+        let (port, authorization) = self.from(place)?;
         self.runner.git(path, May::Fetch { port, authorization: authorization.as_deref() }, arguments).await
     }
 
@@ -138,11 +143,33 @@ impl Clone {
         tokio::fs::rename(self.next(), self.now()).await.map_err(|error| format!("the new clone could not take its place: {error}"))
     }
 
-    /// The branch and the commit the clone at `path` is at.
+    /// What `git` writes of the clone at `path`, whole, where it does what
+    /// it is asked.
+    async fn read(&self, path: &Path, arguments: &[&str]) -> Result<Option<String>, String> {
+        let ran = self.runner.whole(path, May::Read, arguments, String::new()).await?;
+        Ok((ran.code == 0).then(|| ran.wrote.trim_end().to_string()).filter(|wrote| !wrote.is_empty()))
+    }
+
+    /// Where the clone at `path` is.
     async fn stood(&self, path: &Path, place: Place) -> Result<Place, String> {
-        let branch = self.runner.git(path, May::Read, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
-        let commit = self.runner.git(path, May::Read, &["rev-parse", "--quiet", "--verify", "HEAD"]).await?;
-        Ok(Place { branch: branch.done().ok().filter(|name| !name.is_empty()), commit: commit.done().ok().filter(|name| !name.is_empty()), ..place })
+        let previous = match self.read(path, &["rev-parse", "--quiet", "--abbrev-ref", "@{-1}"]).await? {
+            Some(branch) => Some(branch),
+            None => self.read(path, &["rev-parse", "--quiet", "--verify", "@{-1}"]).await?,
+        };
+        Ok(Place {
+            branch: self.read(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?,
+            commit: self.read(path, &["rev-parse", "--quiet", "--verify", "HEAD"]).await?,
+            previous,
+            refs: self.refs(path).await?,
+            ..place
+        })
+    }
+
+    /// Every branch and tag of the clone at `path`: what [`Place::refs`] is.
+    async fn refs(&self, path: &Path) -> Result<String, String> {
+        // One that only names another is the clone's own: `origin/HEAD`.
+        let all = self.runner.whole(path, May::Read, &["for-each-ref", "--format=%(symref) %(objectname) %(refname)"], String::new()).await?.done()?;
+        Ok(all.lines().filter_map(|line| line.strip_prefix(' ')).collect::<Vec<_>>().join("\n"))
     }
 
     /// Where it is, as an agent is told.
@@ -157,36 +184,88 @@ impl Clone {
         })
     }
 
-    /// Go back to where `place` says in the clone at `path`, and answer what
-    /// could not be as it was: rule 2.
+    /// Which of `commits` the clone at `path` does not have.
+    async fn missing(&self, path: &Path, commits: &BTreeSet<&str>) -> Result<BTreeSet<String>, String> {
+        let asked = commits.iter().map(|commit| format!("{commit}\n")).collect();
+        let said = self.runner.whole(path, May::Read, &["cat-file", "--batch-check=%(objectname)"], asked).await?.done()?;
+        Ok(said.lines().filter_map(|line| line.strip_suffix(" missing")).map(str::to_string).collect())
+    }
+
+    /// Change the branches and tags of the clone at `path`, all or none.
+    async fn moved(&self, path: &Path, changes: String) -> Result<(), String> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.runner.whole(path, May::Switch, &["update-ref", "--stdin"], changes).await?.done().map(drop)
+    }
+
+    /// Put the clone at `path`, which has just been made without its files,
+    /// where `place` says, and answer what could not be as it was: rule 2.
     async fn returned(&self, path: &Path, place: &Place) -> Result<Option<String>, String> {
-        let switch = async |arguments: &[&str]| Ok::<_, String>(self.runner.git(path, May::Switch, arguments).await?.code == 0);
-        let commit = place.commit.as_deref();
-        // Its commit, where no branch has it any more.
-        if let Some(commit) = commit
-            && self.runner.git(path, May::Read, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).await?.code != 0
-        {
-            self.fetching(path, place, &["fetch", "--quiet", "--no-tags", "origin", commit]).await?;
+        let pairs = |refs: &str| refs.lines().filter_map(|line| line.split_once(' ')).map(|(commit, name)| (name.to_string(), commit.to_string())).collect::<BTreeMap<_, _>>();
+        let (then, now) = (pairs(&place.refs), pairs(&self.refs(path).await?));
+        let commits: BTreeSet<&str> = then.values().map(String::as_str).chain(place.commit.as_deref()).collect();
+        let mut missing = self.missing(path, &commits).await?;
+        // What no branch of the remote's has now, it may have still.
+        for asked in [missing.iter().cloned().collect::<Vec<_>>(), place.commit.iter().cloned().collect()] {
+            if missing.is_empty() || asked.is_empty() {
+                break;
+            }
+            let (port, authorization) = self.from(place)?;
+            let may = May::Fetch { port, authorization: authorization.as_deref() };
+            self.runner.whole(path, may, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--stdin", "origin"], asked.join("\n") + "\n").await?;
+            missing = self.missing(path, &commits).await?;
         }
-        if let Some(branch) = &place.branch
-            && switch(&["checkout", "--quiet", "--force", branch, "--"]).await?
-        {
-            return Ok(match commit {
-                Some(commit) if !switch(&["reset", "--quiet", "--hard", commit]).await? => Some(format!("The commit it was at, {commit}, is no longer there: it is at the branch's last.")),
-                _ => None,
-            });
+        let there = |commit: &String| !missing.contains(commit);
+        // What it is on: the branch or the commit it was on; else the branch,
+        // as the remote has it; else the default branch.
+        let (own, theirs) = place.branch.as_ref().map(|branch| (format!("refs/heads/{branch}"), format!("refs/remotes/origin/{branch}"))).unzip();
+        let mut lost = None;
+        let mut keeps = BTreeMap::new();
+        let head = match (&own, &place.commit) {
+            (_, Some(commit)) if there(commit) => own.clone().or(Some(commit.clone())),
+            (Some(_), None) => own.clone(),
+            (Some(own), Some(commit)) if let Some(last) = theirs.as_ref().and_then(|theirs| now.get(theirs)) => {
+                lost = Some(format!("The commit it was at, {commit}, is no longer there: it is at the branch's last."));
+                keeps.insert(own.clone(), last.clone());
+                Some(own.clone())
+            }
+            _ => {
+                lost = Some("What it was on is no longer there: it is on the default branch.".to_string());
+                keeps.extend(now.iter().filter(|(name, _)| name.starts_with("refs/heads/")).map(|(name, commit)| (name.clone(), commit.clone())));
+                None
+            }
+        };
+        // Those the remote has had since go first: a name may be another's
+        // folder.
+        self.moved(path, now.keys().filter(|name| !then.contains_key(*name) && !keeps.contains_key(*name)).map(|name| format!("delete {name}\n")).collect()).await?;
+        let (put, gone): (Vec<_>, Vec<_>) = then.iter().filter(|(name, _)| !keeps.contains_key(*name)).partition(|(_, commit)| there(commit));
+        self.moved(path, put.into_iter().chain(&keeps).map(|(name, commit)| format!("update {name} {commit}\n")).collect()).await?;
+        for branch in then.keys().chain(keeps.keys()).filter_map(|name| name.strip_prefix("refs/heads/")) {
+            for (setting, value) in [("remote", "origin".to_string()), ("merge", format!("refs/heads/{branch}"))] {
+                self.runner.git(path, May::Switch, &["config", "--local", &format!("branch.{branch}.{setting}"), &value]).await?.done()?;
+            }
         }
-        if let Some(commit) = commit
-            && switch(&["checkout", "--quiet", "--force", "--detach", commit, "--"]).await?
-        {
-            return Ok(place.branch.as_ref().map(|branch| format!("The branch it was on, {branch}, is no longer there: it is at the commit alone.")));
+        if let Some(head) = &head {
+            // As git writes a switch, which is what `-` is read from.
+            let to = place.branch.as_ref().or(place.commit.as_ref()).unwrap_or(head);
+            let why = place.previous.as_ref().map_or("clone".to_string(), |previous| format!("checkout: moving from {previous} to {to}"));
+            let arguments = match head.starts_with("refs/") {
+                true => ["symbolic-ref", "-m", &why, "HEAD", head].to_vec(),
+                false => ["update-ref", "--no-deref", "-m", &why, "HEAD", head].to_vec(),
+            };
+            self.runner.git(path, May::Switch, &arguments).await?.done()?;
         }
-        // An empty repository has nothing to go to, as before.
-        let default = self.runner.git(path, May::Switch, &["reset", "--quiet", "--hard"]).await?;
-        Ok(match (commit, default.code) {
-            (None, _) => None,
-            _ => Some("Neither the branch nor the commit it was at is there any more: it is at the default branch.".to_string()),
-        })
+        if place.commit.is_some() {
+            self.runner.git(path, May::Switch, &["reset", "--quiet", "--hard"]).await?.done()?;
+        }
+        let others: Vec<&str> = gone.into_iter().map(|(name, _)| name.as_str()).filter(|name| Some(*name) != own.as_deref()).collect();
+        let others = match others.as_slice() {
+            [] => None,
+            [name] => Some(format!("{name} could not be put back: the remote no longer has its commit.")),
+            [first, rest @ ..] => Some(format!("{first} and {} more could not be put back: the remote no longer has their commits.", rest.len())),
+        };
+        Ok(Some([lost, others].into_iter().flatten().collect::<Vec<_>>().join(" ")).filter(|notes| !notes.is_empty()))
     }
 
     /// The clone, which is there: rule 2. With it, what changed where it had
@@ -197,7 +276,7 @@ impl Clone {
             return Ok((here, place, None));
         }
         let place = self.store.place().await?.ok_or("there is no repository yet: clone one with `clone_repository`")?;
-        self.cloned(&place, false).await.map_err(|why| format!("the repository is cloned again when the tool starts, and was not: {why}"))?;
+        self.cloned(&place, false).await.map_err(|why| format!("the repository is to be cloned again, since the tool was stopped, and was not: {why}"))?;
         let changed = self.returned(&self.next(), &place).await?;
         let place = self.stood(&self.next(), place).await?;
         self.replaced().await?;
@@ -221,8 +300,8 @@ impl Clone {
         Ok(format!("{} is cloned. {told}", place.url))
     }
 
-    /// Fetch what the remote has now: rule 4.
-    pub async fn fetch(&self) -> Result<String, String> {
+    /// Get what the remote has now: rule 4.
+    pub async fn pull(&self) -> Result<String, String> {
         let (mut here, place, changed) = self.ready().await?;
         let now = self.now();
         // Rule 3.
@@ -231,20 +310,27 @@ impl Clone {
         if ran.code != 0 {
             // It ended by itself, and left what was there.
             *here = Some(place);
-            return Err(format!("nothing was fetched: {}", ran.why()));
+            return Err(format!("nothing was pulled: {}", ran.why()));
         }
         let mut notes: Vec<String> = changed.into_iter().collect();
-        if let Some(branch) = &place.branch {
-            let theirs = format!("refs/remotes/origin/{branch}");
-            match self.runner.git(&now, May::Read, &["rev-parse", "--quiet", "--verify", &theirs]).await?.code {
-                0 => drop(self.runner.git(&now, May::Switch, &["reset", "--quiet", "--hard", &theirs]).await?.done()?),
-                _ if place.commit.is_some() => notes.push(format!("The remote has no branch {branch} any more.")),
-                _ => {}
+        let refs = self.refs(&now).await?;
+        let refs: BTreeMap<&str, &str> = refs.lines().filter_map(|line| line.split_once(' ')).map(|(commit, name)| (name, commit)).collect();
+        let mut moves = String::new();
+        for (branch, commit) in refs.iter().filter_map(|(name, commit)| Some((name.strip_prefix("refs/heads/")?, commit))) {
+            match refs.get(format!("refs/remotes/origin/{branch}").as_str()) {
+                None => notes.push(format!("The remote has no branch {branch} any more.")),
+                Some(theirs) if theirs == commit => {}
+                // With its files.
+                Some(theirs) if place.branch.as_deref() == Some(branch) => drop(self.runner.git(&now, May::Switch, &["reset", "--quiet", "--hard", theirs]).await?.done()?),
+                Some(theirs) => moves.push_str(&format!("update refs/heads/{branch} {theirs}\n")),
             }
         }
-        let branches = self.runner.git(&now, May::Read, &["for-each-ref", "--format=%(refname)", "refs/heads"]).await?.done()?;
-        for other in branches.lines().filter(|name| Some(*name) != place.branch.as_ref().map(|branch| format!("refs/heads/{branch}")).as_deref()) {
-            self.runner.git(&now, May::Switch, &["branch", "--quiet", "-D", "--", other.trim_start_matches("refs/heads/")]).await?.done()?;
+        self.moved(&now, moves).await?;
+        // A repository that had no commits has them now.
+        if let (Some(branch), None) = (&place.branch, &place.commit)
+            && let Some(theirs) = refs.get(format!("refs/remotes/origin/{branch}").as_str())
+        {
+            self.runner.git(&now, May::Switch, &["reset", "--quiet", "--hard", theirs]).await?.done()?;
         }
         let place = self.stood(&now, place).await?;
         self.store.keep(&place).await?;
@@ -461,59 +547,89 @@ mod confined {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn it_is_where_it_was_in_another_container() {
-        let Some(here) = fresh("returned").await else { return };
-        here.clone.clone(&here.url(), None).await.expect("cloned");
-        // On a branch of the remote's, which it makes of it.
-        here.git(&["switch", "feature"]).await.expect("switched");
-        let feature = here.work("git rev-parse feature");
-        here.work("git switch -q feature; echo more >> feature; git commit -qam more; git push -q origin feature");
-        let second = Here::container(here.name, 1);
-        // At the commit it was at, though the branch has gone on.
-        assert_eq!(git(&second, &["rev-parse", "--symbolic-full-name", "HEAD"]).await.expect("read"), "refs/heads/feature");
-        assert_eq!(git(&second, &["rev-parse", "HEAD"]).await.expect("read"), feature);
-        assert!(git(&second, &["status"]).await.expect("read").contains("behind 'origin/feature' by 1 commit"));
-        // On no branch.
-        git(&second, &["switch", "--detach", "v1"]).await.expect("detached");
-        let third = Here::container(here.name, 2);
-        assert_eq!(git(&third, &["rev-parse", "HEAD"]).await.expect("read"), here.work("git rev-parse v1"));
-        assert!(git(&third, &["status"]).await.expect("read").contains("HEAD detached"));
-        // And back, by the last it was on.
-        git(&third, &["checkout", "main"]).await.expect("switched");
-        assert!(git(&third, &["switch", "-"]).await.is_ok());
-        // A branch and a commit that are gone are said to be.
-        git(&third, &["switch", "feature"]).await.expect("switched");
-        here.work("git push -q origin :feature; rm -rf /srv/git/returned/logs; git -C /srv/git/returned reflog expire --expire=now --all; git -C /srv/git/returned gc -q --prune=now");
-        let said = git(&Here::container(here.name, 3), &["status"]).await.expect("read");
-        assert!(said.contains("cloned again. Neither the branch nor the commit") && said.contains("On branch main"), "{said}");
-        // A history written anew.
-        let fourth = Here::container(here.name, 4);
-        here.work("git switch -q main; git commit -q --amend -m anew; git push -qf origin main; git -C /srv/git/returned reflog expire --expire=now --all; git -C /srv/git/returned gc -q --prune=now");
-        let said = git(&fourth, &["log", "-1", "--format=%s"]).await.expect("read");
-        assert!(said.contains("is no longer there: it is at the branch's last") && said.ends_with("anew"), "{said}");
+    /// All there is to see of where a clone is.
+    async fn seen(clone: &Clone) -> String {
+        let mut seen = Vec::new();
+        for arguments in [&["for-each-ref"][..], &["status"], &["branch", "-avv"], &["log", "--all", "--format=%H %d"], &["rev-parse", "--symbolic-full-name", "HEAD"], &["rev-parse", "HEAD", "@{-1}"]] {
+            seen.push(git(clone, arguments).await.expect("read"));
+        }
+        seen.join("\n")
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_fetch_moves_the_branch_to_the_remotes() {
+    async fn it_is_where_it_was_in_another_container() {
+        let Some(here) = fresh("returned").await else { return };
+        let prune = "git -C /srv/git/returned reflog expire --expire=now --all; git -C /srv/git/returned gc -q --prune=now";
+        here.clone.clone(&here.url(), None).await.expect("cloned");
+        here.git(&["switch", "feature"]).await.expect("switched");
+        let seen_before = seen(&here.clone).await;
+        // The remote goes on, and none of that is seen until it is pulled: a
+        // branch that moved, one that is new, one whose name is another's
+        // folder, a tag, and a branch that is gone.
+        here.work("git switch -q feature; echo more >> feature; git commit -qam more; git branch new; git branch main-2/deep; git tag v2; git push -q origin feature new main-2/deep v2; git push -q origin :main; git -C /srv/git/returned symbolic-ref HEAD refs/heads/feature");
+        let second = Here::container(here.name, 1);
+        assert_eq!(seen(&second).await, seen_before);
+        // Each way of being somewhere, and back by `-`.
+        for to in [&["switch", "--detach", "v1"][..], &["switch", "-"], &["checkout", "v1"], &["checkout", "main"], &["checkout", "origin/feature"], &["switch", "feature"], &["switch", "-"]] {
+            git(&second, to).await.unwrap_or_else(|why| panic!("{to:?}: {why}"));
+            let before = seen(&second).await;
+            let next = Here::container(here.name, 2);
+            assert_eq!(seen(&next).await, before, "{to:?}");
+            sh("rm -rf /clones/returned/2");
+        }
+        git(&second, &["switch", "main"]).await.expect("switched");
+        let said = second.pull().await.expect("pulled");
+        assert!(said.contains("The remote has no branch main any more.") && said.contains("v2"), "{said}");
+        let before = seen(&second).await;
+        assert!(before.contains("refs/remotes/origin/main-2/deep") && before.contains("refs/tags/v2"), "{before}");
+        assert_eq!(seen(&Here::container(here.name, 3)).await, before);
+        // A history written anew: what is gone from the remote is said to be.
+        git(&second, &["switch", "feature"]).await.expect("switched");
+        here.work(&format!("git switch -q feature; git commit -q --amend -m anew; git push -qf origin feature; git push -q origin :new :main-2/deep :v2; {prune}"));
+        let said = git(&Here::container(here.name, 4), &["log", "-1", "--format=%s"]).await.expect("read");
+        assert!(said.contains("it is at the branch's last") && said.contains("could not be put back") && said.ends_with("anew"), "{said}");
+        // And it is there from then on.
+        assert_eq!(git(&Here::container(here.name, 5), &["log", "-1", "--format=%s"]).await.expect("read"), "anew");
+        here.work(&format!("git push -q origin v1:refs/heads/only; git -C /srv/git/returned symbolic-ref HEAD refs/heads/only; git push -q origin :feature; {prune}"));
+        let said = git(&Here::container(here.name, 6), &["status"]).await.expect("read");
+        assert!(said.contains("it is on the default branch") && said.contains("On branch only"), "{said}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_is_cloned_again_only_for_what_needs_it() {
+        let Some(here) = fresh("needed").await else { return };
+        here.clone.clone(&here.url(), None).await.expect("cloned");
+        sh("mv /srv/git/needed /srv/git/away");
+        let second = Here::container(here.name, 1);
+        // What is refused, and another clone, do not need it.
+        assert!(git(&second, &["commit"]).await.expect_err("refused").contains("not run here"));
+        assert!(git(&second, &["log"]).await.expect_err("away").contains("is to be cloned again"));
+        let Some(other) = fresh("instead").await else { return };
+        second.clone(&other.url(), None).await.expect("cloned");
+        sh("rm -rf /srv/git/away");
+        assert!(git(&Here::container(here.name, 2), &["remote", "-v"]).await.expect("read").contains("/instead"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_moves_the_branches_to_the_remotes() {
         let Some(here) = fresh("fetched").await else { return };
         here.clone.clone(&here.url(), None).await.expect("cloned");
         here.git(&["switch", "feature"]).await.expect("switched");
         here.git(&["switch", "main"]).await.expect("switched");
-        let said = here.clone.fetch().await.expect("fetched");
+        let said = here.clone.pull().await.expect("fetched");
         assert!(said.starts_with("There was nothing new."), "{said}");
         here.work("git switch -q main; echo four >> file; git commit -qam third; git tag v2; git switch -q feature; echo x > x; git add .; git commit -qm 'featured more'; git push -q origin main feature v2");
-        let said = here.clone.fetch().await.expect("fetched");
+        let said = here.clone.pull().await.expect("fetched");
         assert!(said.contains("origin/feature") && said.contains("v2") && said.ends_with("third"), "{said}");
         assert!(here.git(&["show", "HEAD:file"]).await.expect("read").ends_with("four"));
-        // Another branch is the remote's too, when it is gone to.
+        // Another branch is the remote's too.
         here.git(&["switch", "feature"]).await.expect("switched");
         assert_eq!(here.git(&["log", "-1", "--format=%s"]).await.expect("read"), "featured more");
         // One rewritten, and one that is gone.
         here.work("git commit -q --amend -m rewritten; git push -qf origin feature");
-        assert!(here.clone.fetch().await.expect("fetched").ends_with("rewritten"));
+        assert!(here.clone.pull().await.expect("fetched").ends_with("rewritten"));
         here.work("git push -q origin :feature");
-        let said = here.clone.fetch().await.expect("fetched");
+        let said = here.clone.pull().await.expect("fetched");
         assert!(said.contains("The remote has no branch feature any more.") && said.ends_with("rewritten"), "{said}");
     }
 
@@ -533,7 +649,7 @@ mod confined {
         // They are there for the next container, and to fetch.
         let second = Here::container(here.name, 1);
         assert!(git(&second, &["log", "-1"]).await.expect("read").contains("second"));
-        second.fetch().await.expect("fetched");
+        second.pull().await.expect("fetched");
         // One that cannot be cloned takes no place, and one that can does.
         assert!(second.clone("https://localhost:8443/absent", None).await.is_err());
         assert!(git(&second, &["remote", "-v"]).await.expect("read").contains("private/one"));
@@ -547,7 +663,11 @@ mod confined {
         sh("rm -rf /srv/git/empty; git init -q --bare -b main /srv/git/empty");
         let said = second.clone("https://localhost:8443/empty", None).await.expect("cloned");
         assert!(said.ends_with("on the branch main, which has no commits."), "{said}");
-        assert!(git(&Here::container(here.name, 3), &["status"]).await.expect("read").contains("No commits yet"));
+        let third = Here::container(here.name, 3);
+        assert!(git(&third, &["status"]).await.expect("read").contains("No commits yet"));
+        sh("git -C /work/other push -q /srv/git/empty main");
+        assert!(git(&Here::container(here.name, 4), &["status"]).await.expect("read").contains("No commits yet"));
+        assert!(third.pull().await.expect("pulled").ends_with("second"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -574,7 +694,7 @@ mod confined {
     }
 
     /// What is tried where git is run, by a program that would do it.
-    const TRIED: &str = r#"
+    const TRIED: &str = r##"
 import ctypes, os, socket, subprocess, sys
 may, clone = sys.argv[1:]
 
@@ -643,7 +763,7 @@ else:
     for family in (socket.AF_INET, socket.AF_INET6, socket.AF_NETLINK, socket.AF_PACKET):
         refused("a socket of family %d" % family, lambda: socket.socket(family, socket.SOCK_DGRAM))
 print("held")
-"#;
+"##;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn nothing_gets_out() {
@@ -656,7 +776,7 @@ print("held")
             let mut order = ordered(&now, may, &["-I", "-S", "-B", "-c", TRIED, name, now.to_str().expect("text")]);
             order.program = python.clone();
             order.execute.push(python.clone());
-            let ran = here.clone.runner.run(&order, None).await.expect("run");
+            let ran = here.clone.runner.run(&order, None, None).await.expect("run");
             assert_eq!(ran.wrote, "held\n", "{name}: {}", ran.said);
         }
     }

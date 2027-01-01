@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::OnceCell;
 
-const TABLE: &str = "create table if not exists clone (one boolean primary key default true check (one), url text not null, username text, password text, branch text, commit text)";
+const TABLE: &str = "create table if not exists clone (one boolean primary key default true check (one), url text not null, username text, password text, branch text, commit text, previous text, refs text not null)";
 
 /// How many times the table is tried to be made: two that make it at once
 /// can fail each other.
@@ -29,6 +29,11 @@ pub struct Place {
     pub branch: Option<String>,
     /// The commit it is at; nothing where the repository has none.
     pub commit: Option<String>,
+    /// The branch or the commit it was on before, which `-` names.
+    pub previous: Option<String>,
+    /// Every branch and tag it knows, the remote's among them, as lines of a
+    /// commit and a name.
+    pub refs: String,
 }
 
 /// The pool, made and its table ensured on first use. A failure leaves
@@ -45,7 +50,7 @@ fn failed(error: sqlx::Error) -> String {
 }
 
 /// A row of it.
-type Row = (String, Option<String>, Option<String>, Option<String>, Option<String>);
+type Row = (String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String);
 
 impl Store {
     /// A store on the database at `url`, and not on the proxy's.
@@ -74,19 +79,21 @@ impl Store {
 
     /// Where the clone was last, if there was one.
     pub async fn place(&self) -> Result<Option<Place>, String> {
-        let row: Option<Row> = sqlx::query_as("select url, username, password, branch, commit from clone").fetch_optional(self.instance().await?).await.map_err(failed)?;
-        Ok(row.map(|(url, username, password, branch, commit)| Place { url, credentials: username.zip(password).map(|(username, password)| Credentials { username, password }), branch, commit }))
+        let row: Option<Row> = sqlx::query_as("select url, username, password, branch, commit, previous, refs from clone").fetch_optional(self.instance().await?).await.map_err(failed)?;
+        Ok(row.map(|(url, username, password, branch, commit, previous, refs)| Place { url, credentials: username.zip(password).map(|(username, password)| Credentials { username, password }), branch, commit, previous, refs }))
     }
 
     /// Keep that it is at `place`, and nothing of where it was.
     pub async fn keep(&self, place: &Place) -> Result<(), String> {
         let (username, password) = place.credentials.as_ref().map(|one| (&one.username, &one.password)).unzip();
-        sqlx::query("insert into clone (url, username, password, branch, commit) values ($1, $2, $3, $4, $5) on conflict (one) do update set url = excluded.url, username = excluded.username, password = excluded.password, branch = excluded.branch, commit = excluded.commit")
+        sqlx::query("insert into clone (url, username, password, branch, commit, previous, refs) values ($1, $2, $3, $4, $5, $6, $7) on conflict (one) do update set url = excluded.url, username = excluded.username, password = excluded.password, branch = excluded.branch, commit = excluded.commit, previous = excluded.previous, refs = excluded.refs")
             .bind(&place.url)
             .bind(username)
             .bind(password)
             .bind(&place.branch)
             .bind(&place.commit)
+            .bind(&place.previous)
+            .bind(&place.refs)
             .execute(self.instance().await?)
             .await
             .map_err(failed)?;

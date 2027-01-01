@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, oneshot};
 
 use crate::confine::Order;
@@ -147,8 +147,13 @@ impl Output {
     }
 }
 
-/// Everything of `from`, by its two ends.
-async fn drained(mut from: impl AsyncRead + Unpin) -> String {
+/// Everything of `from`, by its two ends unless the `whole` is asked for.
+async fn drained(mut from: impl AsyncRead + Unpin, whole: bool) -> String {
+    if whole {
+        let mut all = Vec::new();
+        let _ = from.read_to_end(&mut all).await;
+        return String::from_utf8_lossy(&all).into_owned();
+    }
     let mut output = Output::default();
     let mut piece = vec![0; 16 * 1024];
     while let Ok(read @ 1..) = from.read(&mut piece).await {
@@ -246,16 +251,27 @@ impl Runner {
             May::Fetch { authorization, .. } => authorization,
             _ => None,
         };
-        self.run(&ordered(clone, may, arguments), authorization).await
+        self.run(&ordered(clone, may, arguments), authorization, None).await
     }
 
-    /// Run `order` to its end, with `secret` as what it passes on.
-    pub async fn run(&self, order: &Order, secret: Option<&str>) -> Result<Ran, String> {
+    /// Run git as [`Runner::git`] does, on `input`, for what the program
+    /// itself reads: the whole of it.
+    pub async fn whole(&self, clone: &Path, may: May<'_>, arguments: &[&str], input: String) -> Result<Ran, String> {
+        let authorization = match may {
+            May::Fetch { authorization, .. } => authorization,
+            _ => None,
+        };
+        self.run(&ordered(clone, may, arguments), authorization, Some(input)).await
+    }
+
+    /// Run `order` to its end, with `secret` as what it passes on. Where it
+    /// has an `input`, all that it wrote is answered.
+    pub async fn run(&self, order: &Order, secret: Option<&str>, input: Option<String>) -> Result<Ran, String> {
         // Rule 3.
         let held = self.0.clone().lock_owned().await;
         let written = serde_json::to_string(order).map_err(|error| error.to_string())?;
         let mut command = tokio::process::Command::new(launcher()?);
-        command.arg("--launch").arg(written).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        command.arg("--launch").arg(written).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         for (name, value) in order.secret.iter().zip(secret) {
             command.env(name, value);
         }
@@ -265,7 +281,11 @@ impl Runner {
         let (stay, gone) = oneshot::channel::<()>();
         let waited = tokio::spawn(async move {
             let (Some(wrote), Some(said)) = (git.stdout.take(), git.stderr.take()) else { return Err("git has no output".to_string()) };
-            let (wrote, said) = (tokio::spawn(drained(wrote)), tokio::spawn(drained(said)));
+            let (wrote, said) = (tokio::spawn(drained(wrote, input.is_some())), tokio::spawn(drained(said, false)));
+            if let Some((mut to, input)) = git.stdin.take().zip(input) {
+                // Not written whole to one that ended before it read it.
+                tokio::spawn(async move { drop(to.write_all(input.as_bytes()).await) });
+            }
             let ended = tokio::select! {
                 ended = git.wait() => ended,
                 _ = gone => {
