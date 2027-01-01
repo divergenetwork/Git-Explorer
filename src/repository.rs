@@ -18,13 +18,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use base64::Engine as _;
 use tokio::sync::{Mutex, MutexGuard};
 use url::Url;
 
 use crate::command::{self, Command};
-use crate::run::{ACCOUNT, May, Ran, Runner};
+use crate::run::{ACCOUNT, FILES, May, RECORD, Ran, Runner};
+use crate::shell;
 use crate::store::{Credentials, Place, Store};
 
 /// Where clones are: `now`, and the `next` while it is made.
@@ -103,9 +105,9 @@ impl Repository {
     }
 
     /// Fetch into the clone at `path`, from and as `place` says.
-    async fn fetching(&self, path: &Path, place: &Place, arguments: &[&str]) -> Result<Ran, String> {
+    async fn fetching(&self, path: &Path, place: &Place, new: bool, arguments: &[&str]) -> Result<Ran, String> {
         let (port, authorization) = self.from(place)?;
-        self.runner.git(path, May::Fetch { port, authorization: authorization.as_deref() }, arguments).await
+        self.runner.git(path, May::Fetch { port, authorization: authorization.as_deref(), new }, arguments).await
     }
 
     /// Clone `place` as the next, with the files of its default branch where
@@ -115,11 +117,12 @@ impl Repository {
         // What is removed is used by nothing.
         self.runner.idle().await;
         removed(&next).await?;
-        tokio::fs::create_dir_all(&next).await.and_then(|()| given(&next)).map_err(|error| format!("there is nowhere to clone to: {error}"))?;
+        let folder = next.join(FILES);
+        tokio::fs::create_dir_all(&folder).await.and_then(|()| given(&folder)).map_err(|error| format!("there is nowhere to clone to: {error}"))?;
         let mut arguments = vec!["clone", "--quiet", "--no-recurse-submodules"];
         arguments.extend((!files).then_some("--no-checkout"));
         arguments.extend(["--", &place.url, "."]);
-        let ran = self.fetching(&next, place, &arguments).await;
+        let ran = self.fetching(&next, place, true, &arguments).await;
         let done = ran.and_then(|ran| match ran.code {
             0 => Ok(()),
             _ => Err(ran.why()),
@@ -134,7 +137,8 @@ impl Repository {
             };
             return Err(format!("{} could not be cloned: {why}{hint}", place.url));
         }
-        Ok(())
+        // Git's own record is kept beside the files, and not among them.
+        tokio::fs::rename(folder.join(".git"), next.join(RECORD)).await.map_err(|error| format!("the clone could not be put in its place: {error}"))
     }
 
     /// Make the next the clone there is.
@@ -212,7 +216,7 @@ impl Repository {
                 break;
             }
             let (port, authorization) = self.from(place)?;
-            let may = May::Fetch { port, authorization: authorization.as_deref() };
+            let may = May::Fetch { port, authorization: authorization.as_deref(), new: false };
             self.runner.whole(path, may, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--stdin", "origin"], asked.join("\n") + "\n").await?;
             missing = self.missing(path, &commits).await?;
         }
@@ -310,7 +314,7 @@ impl Repository {
         let now = self.now();
         // Rule 3.
         *here = None;
-        let ran = self.fetching(&now, &place, &["fetch", "--prune", "--tags", "--force", "--no-recurse-submodules", "origin"]).await?;
+        let ran = self.fetching(&now, &place, false, &["fetch", "--prune", "--tags", "--force", "--no-recurse-submodules", "origin"]).await?;
         if ran.code != 0 {
             // It ended by itself, and left what was there.
             *here = Some(place);
@@ -345,6 +349,19 @@ impl Repository {
             fetched => fetched,
         };
         Ok([vec![fetched], notes, vec![told]].concat().join("\n"))
+    }
+
+    /// Run `command` in a shell, where the files are: see [`shell`].
+    pub async fn shell(&self, command: &str, limit: Duration) -> Result<String, String> {
+        let (here, _, changed) = self.ready().await?;
+        let order = shell::order(&self.now(), command)?;
+        let ran = self.runner.run(&order, None, None, Some(limit)).await?;
+        drop(here);
+        let note = |said: String| match &changed {
+            Some(changed) => format!("[The repository was cloned again. {changed}]\n{said}"),
+            None => said,
+        };
+        shell::said(&ran, limit).map(note).map_err(note)
     }
 
     /// Run git on `arguments`: see [`command`].
@@ -460,7 +477,7 @@ mod confined {
 
         /// Everything that is in the clone, but for its record of itself.
         fn whole(&self) -> String {
-            sh(&format!("cd /clones/{}/0/now; find . | sort | while read -r one; do stat -c '%n %a %Y %s' \"$one\"; done; find . -type f | sort | xargs sha256sum", self.name))
+            sh(&format!("cd /clones/{}/0/now/files; find . | sort | while read -r one; do stat -c '%n %a %Y %s' \"$one\"; done; find . -type f | sort | xargs sha256sum", self.name))
         }
     }
 
@@ -737,10 +754,11 @@ def reached(port):
     with socket.create_connection(("127.0.0.1", port)): pass
 
 inside = clone + "/written"
-if may == "read":
+if may in ("read", "shell"):
+    refused("writing beside the files", lambda: open(clone + "/git/config", "a"))
     refused("writing in the clone", lambda: open(inside, "w"))
-    refused("removing in the clone", lambda: os.unlink(clone + "/file"))
-    refused("changing a file's rights", lambda: os.truncate(clone + "/file", 0))
+    refused("removing in the clone", lambda: os.unlink(clone + "/files/file"))
+    refused("changing a file's rights", lambda: os.truncate(clone + "/files/file", 0))
 else:
     open(inside, "w").close()
     # A program that it brings is not one it runs.
@@ -756,6 +774,7 @@ if may == "fetch":
     refused("listening", lambda: socket.socket().bind(("127.0.0.1", 8081)))
     refused("a raw socket", lambda: socket.socket(socket.AF_PACKET, socket.SOCK_RAW))
     refused("the kernel's socket", lambda: socket.socket(socket.AF_NETLINK, socket.SOCK_RAW))
+if may in ("fetch", "shell"):
     if os.fork() == 0:
         for program in ("/bin/sh", "/bin/busybox"):
             refused("starting " + program, lambda: os.execv(program, [program]))
@@ -764,10 +783,75 @@ if may == "fetch":
 else:
     refused("fork", os.fork)
     refused("a shell", lambda: subprocess.run(["/bin/sh", "-c", "id"]))
+if may != "fetch":
     for family in (socket.AF_INET, socket.AF_INET6, socket.AF_NETLINK, socket.AF_PACKET):
         refused("a socket of family %d" % family, lambda: socket.socket(family, socket.SOCK_DGRAM))
 print("held")
 "##;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shell_reads_and_does_nothing_else() {
+        let Some(here) = fresh("shell").await else { return };
+        let second = Duration::from_secs(30);
+        let run = async |command: &str| here.clone.shell(command, second).await;
+        assert!(run("ls").await.expect_err("none").contains("clone_repository"));
+        here.clone.replace(&here.url(), None).await.expect("cloned");
+        let whole = here.whole();
+        for (command, is) in [
+            ("find . -type f | sort", "./.gitattributes\n./file\n./folder/deep"),
+            ("grep -rn t[wh] . | wc -l", "2"),
+            ("cat folder/deep", "deep"),
+            ("cd folder && ls && git log --oneline -- deep | wc -l", "deep\n1"),
+            ("awk '{ n += length($0) } END { print n }' file", "11"),
+            ("sed -n 2p file", "two"),
+            ("sort -r file | head -1", "two"),
+            ("find . -name deep -print0 | xargs -0 cat", "deep"),
+            ("diff <(sed 1d file) <(tail -n 2 file) && echo same", "same"),
+            ("cat <<< here", "here"),
+            ("echo '{\"a\":[1,2]}' | jq .a[1]", "2"),
+            ("for one in 1 2 3; do echo $one & done; wait", "1\n2\n3"),
+            ("sh -c 'echo inner'", "inner"),
+            ("git show v1:file | tail -1", "two"),
+            ("echo out; echo err >&2; exit 3", "out\nerr\n[The exit code is 3.]"),
+            ("grep absent file", "The exit code is 1."),
+            ("true", "It wrote nothing."),
+        ] {
+            assert_eq!(run(command).await.as_deref(), Ok(is), "{command}");
+        }
+        assert!(run("tree").await.expect("read").contains("deep") && run("file file").await.expect("read").contains("text"));
+        // What each of these would do is not done.
+        for command in [
+            "echo x > new", "rm -rf .", "sed -i s/one/1/ file", "touch file", "mkdir new", "find . -delete", "mv file other", "chmod 777 file", "cp file /tmp/x", "echo x > /dev/shm/x", "echo x >> $GIT_DIR/config", "git commit --allow-empty -m x", "git checkout v1", "git config a.b c", "git branch new",
+            "cat /etc/passwd", "cat link", "cat /proc/1/environ", "ls /", "ls ..", "ls /proc", "busybox id", "/bin/busybox id", "python3 -c 1", "wget https://localhost:8443", "exec 3<>/dev/tcp/127.0.0.1/8443", "exec 3<>/dev/udp/127.0.0.1/53", "git fetch", "kill -9 1", "kill -9 $PPID", "apk add curl", "su",
+        ] {
+            let said = run(&format!("{command} && echo DONE")).await;
+            assert!(said.as_ref().is_ok_and(|said| !said.contains("DONE")), "{command}: {said:?}");
+            assert_eq!(whole, here.whole(), "{command}");
+        }
+        // One without end is ended, with all that it started.
+        let why = here.clone.shell("echo begun; sleep 100 & while true; do :; done", Duration::from_secs(1)).await.expect_err("ended");
+        assert!(why.starts_with("begun\n") && why.contains("time limit, 1 seconds"), "{why}");
+        let why = here.clone.shell("f() { f | f & }; f; sleep 100", Duration::from_secs(2)).await;
+        println!("one that starts without end: {} characters", why.unwrap_or_else(|why| why).len());
+        assert_eq!(sh("ps -o user,args | grep '^61234\\|^explorer' | grep -v grep || true"), "");
+        assert_eq!(run("echo after").await.as_deref(), Ok("after"));
+        // In another container, it is cloned for it.
+        assert_eq!(Here::container(here.name, 1).shell("cat folder/deep", second).await.as_deref(), Ok("deep"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_leaves_a_commit_where_it_is() {
+        let Some(here) = fresh("older").await else { return };
+        here.clone.replace(&here.url(), None).await.expect("cloned");
+        here.git(&["switch", "--detach", "v1"]).await.expect("detached");
+        let whole = here.whole();
+        here.work("git switch -q main; echo four >> file; git commit -qam third; git push -q origin main");
+        let said = here.clone.pull().await.expect("pulled");
+        assert!(said.contains("origin/main") && said.contains("on no branch") && said.ends_with("first"), "{said}");
+        assert_eq!(whole, here.whole());
+        here.git(&["switch", "main"]).await.expect("switched");
+        assert_eq!(here.git(&["log", "-1", "--format=%s"]).await.expect("read"), "third");
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn nothing_gets_out() {
@@ -776,11 +860,12 @@ print("held")
         sh("echo secret > /clones/beside");
         let now = here.clone.now();
         let python = PathBuf::from(sh("readlink -f /usr/bin/python3"));
-        for (name, may) in [("read", May::Read), ("switch", May::Switch), ("fetch", May::Fetch { port: 8443, authorization: None })] {
+        for (name, may) in [("read", May::Read), ("switch", May::Switch), ("fetch", May::Fetch { port: 8443, authorization: None, new: false }), ("shell", May::Read)] {
             let mut order = ordered(&now, may, &["-I", "-S", "-B", "-c", TRIED, name, now.to_str().expect("text")]);
+            order.starts |= name == "shell";
             order.program = python.clone();
             order.execute.push(python.clone());
-            let ran = here.clone.runner.run(&order, None, None).await.expect("run");
+            let ran = here.clone.runner.run(&order, None, None, None).await.expect("run");
             assert_eq!(ran.wrote, "held\n", "{name}: {}", ran.said);
         }
     }

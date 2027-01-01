@@ -1,5 +1,5 @@
-//! Git-Explorer: one agent's clone of a git repository, to explore and not
-//! to change.
+//! Git-Explorer: one agent's clone of a git repository, to explore with git
+//! and a shell, and not to change.
 //!
 //! The program is an HTTP server on the container's loopback, at the port
 //! [`diverge_sdk::container_proxy::inside::port()`] names, and the proxy the
@@ -24,6 +24,7 @@ mod mcp;
 mod register;
 mod repository;
 mod run;
+mod shell;
 mod store;
 
 use std::io::Write as _;

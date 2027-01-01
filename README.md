@@ -1,12 +1,14 @@
 # Git-Explorer
 
 A [Diverge](https://diverge.network) tool that lets an agent clone a git
-repository, public or private, and explore it with git, without changing
-anything.
+repository, public or private, and explore it with git and a shell, without
+changing anything.
 
-The agent has three tools: `clone_repository`, `pull_repository`, and
-`git`, which runs the commands that read, and `switch` and `checkout`. It
-has one repository at a time. When the tool has been stopped, the
+The agent has four tools: `clone_repository`, `pull_repository`, `git`,
+which runs the commands that read, and `switch` and `checkout`, and
+`shell`, which runs bash on the files. What holds the shell is the kernel:
+it can write nothing, reach no network, and read nothing but the clone.
+The agent has one repository at a time. When the tool has been stopped, the
 repository is cloned again at its next use, with every branch, tag and
 commit where it was. The [document](.diverge/DIVERGE.md) says how to set it
 up.
@@ -19,7 +21,8 @@ What follows is for building and releasing the image.
 |---|---|
 | `src/repository.rs` | the one clone: made, pulled, and put back where it was |
 | `src/command.rs` | what an agent may have git do |
-| `src/run.rs`, `src/confine.rs` | git run, and what shuts it in: Landlock, seccomp and limits |
+| `src/shell.rs` | the shell, and the programs it may start |
+| `src/run.rs`, `src/confine.rs` | both run, and what shuts them in: Landlock, seccomp and limits |
 | `src/store.rs` | where the clone was, in the tool's own database |
 | `src/mcp.rs` | the agent's tools |
 

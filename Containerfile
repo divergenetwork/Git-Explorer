@@ -29,8 +29,15 @@ RUN cargo build --release --locked -p git-explorer
 # alpine:latest, by digest.
 FROM docker.io/library/alpine@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b
 
-# Git, with the certificates it knows a host by.
-RUN apk add --no-cache git ca-certificates-bundle
+# Git, with the certificates it knows a host by, and the shell with the
+# programs it may start: `PROGRAMS` in `shell.rs`. They are GNU's own, each a
+# program by itself: Alpine's are one, with much else in it.
+RUN apk add --no-cache git ca-certificates-bundle bash coreutils findutils grep sed gawk diffutils file jq tree
+
+# What the shell finds by another name.
+RUN mkdir -p /usr/local/lib/git-explorer \
+    && ln -s /bin/bash /usr/local/lib/git-explorer/sh \
+    && ln -s /usr/bin/gawk /usr/local/lib/git-explorer/awk
 
 # The account git runs as: one with nothing. Its number is the program's own,
 # `ACCOUNT` in `run.rs`.

@@ -13,12 +13,14 @@
 //!    hook, no pager, no editor, no helper, no submodule.
 //! 3. **One at a time**, since ending one ends every process of its account.
 //! 4. **One that is waited for no longer is ended**, and the next begins
-//!    once it has. There is no limit on how long one takes.
+//!    once it has. Git has no limit on how long it takes, and the shell has the
+//!    one the agent states.
 //! 5. **What it writes is answered by its two ends** where it is long.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, oneshot};
@@ -65,6 +67,13 @@ const SETTINGS: [(&str, &str); 19] = [
     ("http.followRedirects", "false"),
 ];
 
+/// Where the files of a clone are, in its folder: what an agent sees, and
+/// nothing of git's own beside them.
+pub const FILES: &str = "files";
+
+/// Where git's own record of it is.
+pub const RECORD: &str = "git";
+
 /// What a run may do: rule 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum May<'a> {
@@ -72,8 +81,9 @@ pub enum May<'a> {
     Read,
     /// Change the clone too, with what it has already.
     Switch,
-    /// And fetch, from the port `port`, as whom `authorization` says.
-    Fetch { port: u16, authorization: Option<&'a str> },
+    /// And fetch, from the port `port`, as whom `authorization` says. Where it
+    /// is `new`, there is no clone yet, and this makes it.
+    Fetch { port: u16, authorization: Option<&'a str>, new: bool },
 }
 
 /// How a run ended.
@@ -85,6 +95,8 @@ pub struct Ran {
     pub said: String,
     /// Its exit code.
     pub code: i32,
+    /// Whether it reached its time limit, and was ended.
+    pub timed_out: bool,
 }
 
 impl Ran {
@@ -172,7 +184,8 @@ fn launcher() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|error| format!("the program could not find itself: {error}"))
 }
 
-/// The order git is run by in `clone`, on `arguments`.
+/// The order git is run by on `arguments`, for the clone whose folder is
+/// `clone`. It starts where the files are.
 pub fn ordered(clone: &Path, may: May<'_>, arguments: &[&str]) -> Order {
     let mut settings = SETTINGS.to_vec();
     if let May::Fetch { authorization: None, .. } = may {
@@ -191,11 +204,16 @@ pub fn ordered(clone: &Path, may: May<'_>, arguments: &[&str]) -> Order {
         // Who moves a branch, in the clone's own record of it.
         ("GIT_COMMITTER_NAME", "git-explorer"),
         ("GIT_COMMITTER_EMAIL", "git-explorer"),
-        // The clone is where it starts, and is looked for nowhere above.
-        ("GIT_CEILING_DIRECTORIES", "/"),
     ]
     .map(|(name, value)| (name.to_string(), value.to_string()))
     .to_vec();
+    let (files, record) = (clone.join(FILES), clone.join(RECORD));
+    if !matches!(may, May::Fetch { new: true, .. }) {
+        // Stated, and looked for nowhere: a repository may hold what looks
+        // like another.
+        environment.push(("GIT_DIR".to_string(), record.display().to_string()));
+        environment.push(("GIT_WORK_TREE".to_string(), files.display().to_string()));
+    }
     for (number, (name, value)) in settings.iter().enumerate() {
         environment.push((format!("GIT_CONFIG_KEY_{number}"), name.to_string()));
         environment.push((format!("GIT_CONFIG_VALUE_{number}"), value.to_string()));
@@ -204,7 +222,7 @@ pub fn ordered(clone: &Path, may: May<'_>, arguments: &[&str]) -> Order {
     let mut secret = Vec::new();
     let mut count = settings.len();
     let fetches = match may {
-        May::Fetch { port, authorization } => {
+        May::Fetch { port, authorization, .. } => {
             read.extend(["/etc/ssl", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"].map(PathBuf::from));
             if authorization.is_some() {
                 // Its value is the launcher's own environment's.
@@ -218,19 +236,20 @@ pub fn ordered(clone: &Path, may: May<'_>, arguments: &[&str]) -> Order {
     };
     environment.push(("GIT_CONFIG_COUNT".to_string(), count.to_string()));
     let (read, write) = match may {
-        May::Read => ([read, vec![clone.to_path_buf()]].concat(), Vec::new()),
+        May::Read => ([read, vec![files.clone(), record]].concat(), Vec::new()),
         _ => (read, vec![clone.to_path_buf()]),
     };
     Order {
         program: PathBuf::from(GIT[0]),
         arguments: arguments.iter().map(|argument| argument.to_string()).collect(),
         environment,
-        directory: clone.to_path_buf(),
+        directory: files,
         account: (ACCOUNT, ACCOUNT),
         read: read.into_iter().filter(|path| path.exists()).collect(),
         execute: GIT.map(PathBuf::from).into_iter().chain([PathBuf::from(format!("/lib/ld-musl-{}.so.1", std::env::consts::ARCH))]).collect(),
         write,
         secret,
+        starts: fetches.is_some(),
         fetches,
     }
 }
@@ -251,7 +270,7 @@ impl Runner {
             May::Fetch { authorization, .. } => authorization,
             _ => None,
         };
-        self.run(&ordered(clone, may, arguments), authorization, None).await
+        self.run(&ordered(clone, may, arguments), authorization, None, None).await
     }
 
     /// Run git as [`Runner::git`] does, on `input`, for what the program
@@ -261,12 +280,13 @@ impl Runner {
             May::Fetch { authorization, .. } => authorization,
             _ => None,
         };
-        self.run(&ordered(clone, may, arguments), authorization, Some(input)).await
+        self.run(&ordered(clone, may, arguments), authorization, Some(input), None).await
     }
 
     /// Run `order` to its end, with `secret` as what it passes on. Where it
-    /// has an `input`, all that it wrote is answered.
-    pub async fn run(&self, order: &Order, secret: Option<&str>, input: Option<String>) -> Result<Ran, String> {
+    /// has an `input`, all that it wrote is answered, and where it has a
+    /// `limit`, it is ended there.
+    pub async fn run(&self, order: &Order, secret: Option<&str>, input: Option<String>, limit: Option<Duration>) -> Result<Ran, String> {
         // Rule 3.
         let held = self.0.clone().lock_owned().await;
         let written = serde_json::to_string(order).map_err(|error| error.to_string())?;
@@ -287,10 +307,15 @@ impl Runner {
                 tokio::spawn(async move { drop(to.write_all(input.as_bytes()).await) });
             }
             let ended = tokio::select! {
-                ended = git.wait() => ended,
-                _ = gone => {
+                ended = git.wait() => Some(ended),
+                () = async { match limit { Some(limit) => tokio::time::sleep(limit).await, None => std::future::pending().await } } => None,
+                _ = gone => None,
+            };
+            let (timed_out, ended) = match ended {
+                Some(ended) => (false, ended),
+                None => {
                     end(&mut git);
-                    git.wait().await
+                    (true, git.wait().await)
                 }
             };
             drop(held);
@@ -298,7 +323,7 @@ impl Runner {
             let (wrote, said) = (wrote.await.unwrap_or_default(), said.await.unwrap_or_default());
             match code == crate::UNCONFINED && said.contains(crate::NOT_RUN) {
                 true => Err(said.trim().to_string()),
-                false => Ok(Ran { wrote, said, code }),
+                false => Ok(Ran { wrote, said, code, timed_out }),
             }
         });
         let ran = waited.await;
@@ -338,14 +363,14 @@ mod tests {
     fn no_run_may_do_more_than_it_needs() {
         let clone = Path::new("/clone");
         let read = ordered(clone, May::Read, &["log"]);
-        assert_eq!((read.write.len(), read.fetches, read.secret.len()), (0, None, 0));
+        assert_eq!((read.write.len(), read.fetches, read.secret.len(), read.starts), (0, None, 0, false));
         let switch = ordered(clone, May::Switch, &["switch", "main"]);
         assert_eq!((switch.write, switch.fetches), (vec![clone.to_path_buf()], None));
         // What it signs in with is in no order.
-        let fetch = ordered(clone, May::Fetch { port: 443, authorization: Some("Authorization: Basic c2VjcmV0") }, &["fetch"]);
+        let fetch = ordered(clone, May::Fetch { port: 443, authorization: Some("Authorization: Basic c2VjcmV0"), new: false }, &["fetch"]);
         assert_eq!((fetch.fetches, fetch.secret.len()), (Some(443), 1));
         assert!(!serde_json::to_string(&fetch).expect("JSON").contains("c2VjcmV0"));
         let redirects = |order: &Order| order.environment.iter().any(|(_, value)| value == "initial");
-        assert!(!redirects(&fetch) && redirects(&ordered(clone, May::Fetch { port: 443, authorization: None }, &["fetch"])));
+        assert!(!redirects(&fetch) && redirects(&ordered(clone, May::Fetch { port: 443, authorization: None, new: true }, &["fetch"])));
     }
 }

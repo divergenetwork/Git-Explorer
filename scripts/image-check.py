@@ -54,7 +54,7 @@ assert post("/register", registration)[0] == 204
 rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "1"}})
 rpc("notifications/initialized", {}, None)
 tools = rpc("tools/list", {})["tools"]
-assert [tool["name"] for tool in tools] == ["clone_repository", "pull_repository", "git"]
+assert [tool["name"] for tool in tools] == ["clone_repository", "pull_repository", "git", "shell"]
 
 if sys.argv[1] == "first":
     assert "clone_repository" in git("log", failed=True)
@@ -71,6 +71,9 @@ if sys.argv[1] == "first":
     git("log", "-p")
     git("grep", "-n", "malloc", "HEAD")
     git("switch", "--detach", "7.0.0")
+    print(call("shell", command="grep -rhoE '^#include <[a-z/_]+\\.h>' src | sort | uniq -c | sort -rn | head -5", timeout_seconds=60))
+    print(call("shell", command="find . -name '*.c' | xargs wc -l | sort -n | tail -3; tree -L 1", timeout_seconds=60))
+    assert "DONE" not in call("shell", command="echo x > new && echo DONE", timeout_seconds=5)
     assert "not run here" in git("commit", "-m", "x", failed=True)
 else:
     print(git("status"))

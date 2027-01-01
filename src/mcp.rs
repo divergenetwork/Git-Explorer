@@ -12,10 +12,10 @@ use serde_json::Value;
 
 use crate::NAME;
 use crate::repository::Repository;
-use crate::store;
+use crate::{shell, store};
 
 /// Every tool's name, in the order they are listed.
-const NAMES: [&str; 3] = ["clone_repository", "pull_repository", "git"];
+const NAMES: [&str; 4] = ["clone_repository", "pull_repository", "git", "shell"];
 
 /// `clone_repository`'s parameters.
 #[derive(Deserialize, JsonSchema)]
@@ -47,6 +47,16 @@ struct Git {
     arguments: Vec<String>,
 }
 
+/// `shell`'s parameters.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Shell {
+    /// The command, as bash reads it.
+    command: String,
+    /// How long it may run, in seconds: 1 to 600.
+    timeout_seconds: u64,
+}
+
 /// What a tool that takes nothing takes.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +70,10 @@ fn all() -> Vec<Tool> {
         tool::<Git>(
             NAMES[2],
             "Run git on the repository. It can be read and not changed. `switch` and `checkout` go to one branch, tag or commit. Also run: annotate, blame, branch, cat-file, cherry, count-objects, describe, diff, diff-index, diff-tree, for-each-ref, grep, log, ls-files, ls-tree, merge-base, name-rev, reflog, remote, rev-list, rev-parse, shortlog, show, show-branch, show-ref, status, tag, var, whatchanged. No shell reads the arguments: there are no pipes, quotes or globs but git's own. Long output is cut in its middle.",
+        ),
+        tool::<Shell>(
+            NAMES[3],
+            "Run a bash command on the repository's files, from its top folder. It reads, and can write no file anywhere, not even a temporary one. There are bash, the coreutils, find, xargs, grep, sed, awk, diff, file, jq, tree and git, and no network. To go to another branch, tag or commit, use `git`. Long output is cut in its middle.",
         ),
     ]
 }
@@ -85,6 +99,10 @@ async fn called(repository: &Repository, name: &str, arguments: JsonObject) -> R
         "pull_repository" => {
             let Nothing {} = parameters(arguments)?;
             repository.pull().await
+        }
+        "shell" => {
+            let asked: Shell = parameters(arguments)?;
+            repository.shell(&asked.command, shell::limit(asked.timeout_seconds)?).await
         }
         "git" => repository.git(&parameters::<Git>(arguments)?.arguments).await,
         _ => Err(format!("there is no tool named {name}")),

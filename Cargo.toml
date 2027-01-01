@@ -1,5 +1,5 @@
 # The image `git-explorer`: an agent's own clone of a git repository, to
-# explore and not to change.
+# explore with git and a shell, and not to change.
 [package]
 name = "git-explorer"
 publish = false
@@ -25,7 +25,7 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 # Where the clone was, through the proxy's loopback pgwire: no TLS, since
 # the proxy is beside the program.
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
-tokio = { version = "1.54.1", default-features = false, features = ["net", "rt-multi-thread", "sync", "fs", "io-util", "macros", "process"] }
+tokio = { version = "1.54.1", default-features = false, features = ["net", "rt-multi-thread", "sync", "fs", "io-util", "macros", "process", "time"] }
 url = { version = "2" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
