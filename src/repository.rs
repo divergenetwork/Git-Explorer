@@ -167,9 +167,10 @@ impl Repository {
 
     /// Every branch and tag of the clone at `path`: what [`Place::refs`] is.
     async fn refs(&self, path: &Path) -> Result<String, String> {
-        // One that only names another is the clone's own: `origin/HEAD`.
+        // One that only names another, as `origin/HEAD` does, is a line of
+        // the one it names and its own.
         let all = self.runner.whole(path, May::Read, &["for-each-ref", "--format=%(symref) %(objectname) %(refname)"], String::new()).await?.done()?;
-        Ok(all.lines().filter_map(|line| line.strip_prefix(' ')).collect::<Vec<_>>().join("\n"))
+        Ok(all.lines().filter_map(|line| line.strip_prefix(' ').map(str::to_string).or_else(|| line.split_once(' ').and_then(|(names, rest)| Some(format!("{names} {}", rest.split_once(' ')?.1))))).collect::<Vec<_>>().join("\n"))
     }
 
     /// Where it is, as an agent is told.
@@ -203,7 +204,10 @@ impl Repository {
     /// where `place` says, and answer what could not be as it was: rule 2.
     async fn returned(&self, path: &Path, place: &Place) -> Result<Option<String>, String> {
         let pairs = |refs: &str| refs.lines().filter_map(|line| line.split_once(' ')).map(|(commit, name)| (name.to_string(), commit.to_string())).collect::<BTreeMap<_, _>>();
-        let (then, now) = (pairs(&place.refs), pairs(&self.refs(path).await?));
+        let (mut then, mut now) = (pairs(&place.refs), pairs(&self.refs(path).await?));
+        // What only names another is put back last.
+        let names = |_: &String, to: &mut String| to.starts_with("refs/");
+        let (names_then, names_now): (Vec<_>, Vec<_>) = (then.extract_if(.., names).collect(), now.extract_if(.., names).collect());
         let commits: BTreeSet<&str> = then.values().map(String::as_str).chain(place.commit.as_deref()).collect();
         let mut missing = self.missing(path, &commits).await?;
         // What no branch of the remote's has now, it may have still.
@@ -236,11 +240,17 @@ impl Repository {
                 None
             }
         };
+        for (name, _) in &names_now {
+            self.runner.git(path, May::Switch, &["symbolic-ref", "--delete", name]).await?.done()?;
+        }
         // Those the remote has had since go first: a name may be another's
         // folder.
         self.moved(path, now.keys().filter(|name| !then.contains_key(*name) && !keeps.contains_key(*name)).map(|name| format!("delete {name}\n")).collect()).await?;
         let (put, gone): (Vec<_>, Vec<_>) = then.iter().filter(|(name, _)| !keeps.contains_key(*name)).partition(|(_, commit)| there(commit));
         self.moved(path, put.into_iter().chain(&keeps).map(|(name, commit)| format!("update {name} {commit}\n")).collect()).await?;
+        for (name, to) in &names_then {
+            self.runner.git(path, May::Switch, &["symbolic-ref", name, to]).await?.done()?;
+        }
         for branch in then.keys().chain(keeps.keys()).filter_map(|name| name.strip_prefix("refs/heads/")) {
             for (setting, value) in [("remote", "origin".to_string()), ("merge", format!("refs/heads/{branch}"))] {
                 self.runner.git(path, May::Switch, &["config", "--local", &format!("branch.{branch}.{setting}"), &value]).await?.done()?;
@@ -500,7 +510,7 @@ mod confined {
             (&["show-ref"], "refs/tags/v1"),
             (&["show-branch", "-a"], "second"),
             (&["cherry", "main", "origin/feature"], "+ "),
-            (&["name-rev", "HEAD"], "main"),
+            (&["name-rev", "--refs=heads/*", "HEAD"], "main"),
             (&["count-objects", "-v"], "in-pack"),
             (&["diff-tree", "-r", "v1", "HEAD"], "file"),
             (&["diff-index", "v1"], "file"),
@@ -566,7 +576,7 @@ mod confined {
         // The remote goes on, and none of that is seen until it is pulled: a
         // branch that moved, one that is new, one whose name is another's
         // folder, a tag, and a branch that is gone.
-        here.work("git switch -q feature; echo more >> feature; git commit -qam more; git branch new; git branch main-2/deep; git tag v2; git push -q origin feature new main-2/deep v2; git push -q origin :main; git -C /srv/git/returned symbolic-ref HEAD refs/heads/feature");
+        here.work("git switch -q feature; echo more >> feature; git commit -qam more; git branch new; git branch main-2/deep; git tag v2; git push -q origin feature new main-2/deep v2; git -C /srv/git/returned symbolic-ref HEAD refs/heads/feature; git push -q origin :main");
         let second = Here::container(here.name, 1);
         assert_eq!(seen(&second).await, seen_before);
         // Each way of being somewhere, and back by `-`.
