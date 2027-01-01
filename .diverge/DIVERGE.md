@@ -17,3 +17,70 @@
 }
 ---
 # Git-Explorer
+
+Lets an agent clone a git repository, public or private, and explore it with git, without changing anything.
+
+## Setting it up
+
+Create a tool template with this image and give it to an agent. Each agent has a clone of its own.
+
+```json
+{
+  "type": "tool",
+  "image": {
+    "digest": "<this image's digest>",
+    "references": [{"registry": "registry.diverge.network", "name": "diverge/git-explorer"}]
+  },
+  "extra_memory": 0,
+  "extra_disk": 0,
+  "authorizer": "none",
+  "arguments": {}
+}
+```
+
+- **`authorizer`** may be `"none"`: the tool asks nothing of your civilization.
+- **`extra_disk`**, in bytes, is for a large repository. The tool has 2 GiB. It needs room for the repository's whole
+  history and its files, and for twice that while one repository replaces another.
+- **`extra_memory`**, in bytes, is for one with a very long history or very large files. The tool has 256 MiB.
+
+## What the agent can do
+
+| tool | |
+|---|---|
+| `clone_repository` | clones a repository from its `https` address, with a name and a password or token if it is private |
+| `pull_repository` | gets what the remote has now |
+| `git` | runs a git command that reads, such as `log`, `show`, `diff`, `blame`, `grep` or `ls-tree`, and goes to a branch, a tag or a commit with `switch` or `checkout` |
+
+- **It has one repository at a time.** Cloning another replaces it.
+- **It reads a file with git**: `show HEAD:<path>`.
+- **It cannot commit, push, or change a file, a branch or a tag.**
+- **Submodules and Git LFS files are not fetched.** An LFS file shows as its pointer.
+
+## What it is allowed to do
+
+- It reaches the address the agent gives it, and nothing else of yours. To keep an agent from a private
+  repository, do not give it credentials for one.
+- It runs git and no other program: there is no shell, and nothing a repository holds is run.
+
+## What it keeps
+
+- **The repository's address, the credentials the agent gave, and where the agent was**: what it has checked out,
+  and every branch and tag as it last saw them. Give a token that can only read, and only what the agent needs.
+  The credentials are kept as plain text in the tool's own database, until another repository is cloned or the
+  tool is deleted. No tool shows them to the agent again.
+- **Not the repository itself.** It is cloned again when the agent next uses it after the tool has stopped, so that
+  first command takes as long as a clone. The agent is then exactly where it was, even if the remote has moved on.
+
+## If it does not work
+
+| what the agent sees | why | what to do |
+|---|---|---|
+| could not read Username | the repository is private, or is not there | give credentials, or correct the address |
+| a clone with credentials fails on a redirect | the repository has moved, and credentials are not sent to another address | give the new address |
+| no space left on device | the repository is larger than the disk | more `extra_disk`, in a new template |
+| git was killed | the tool ran out of memory | more `extra_memory`, in a new template |
+| what it was on is no longer there | the branch or commit was removed from the remote while the tool was stopped | nothing: it is on the default branch |
+
+## Source
+
+[divergenetwork/Git-Explorer](https://github.com/divergenetwork/Git-Explorer)
