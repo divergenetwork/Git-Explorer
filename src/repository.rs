@@ -31,7 +31,7 @@ use crate::store::{Credentials, Place, Store};
 const ROOT: &str = "/repository";
 
 /// The clone, and what it is worked on with.
-pub struct Clone {
+pub struct Repository {
     root: PathBuf,
     store: Store,
     runner: Runner,
@@ -39,9 +39,9 @@ pub struct Clone {
     here: Mutex<Option<Place>>,
 }
 
-impl Default for Clone {
-    fn default() -> Clone {
-        Clone { root: PathBuf::from(ROOT), store: Store::default(), runner: Runner::default(), here: Mutex::default() }
+impl Default for Repository {
+    fn default() -> Repository {
+        Repository { root: PathBuf::from(ROOT), store: Store::default(), runner: Runner::default(), here: Mutex::default() }
     }
 }
 
@@ -82,11 +82,11 @@ fn given(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-impl Clone {
+impl Repository {
     /// One beside others, for a test.
     #[cfg(all(test, target_os = "linux"))]
-    fn at(root: PathBuf, database: String) -> Clone {
-        Clone { root, store: Store::at(database), ..Clone::default() }
+    fn at(root: PathBuf, database: String) -> Repository {
+        Repository { root, store: Store::at(database), ..Repository::default() }
     }
 
     fn now(&self) -> PathBuf {
@@ -286,7 +286,7 @@ impl Clone {
     }
 
     /// Clone the repository at `url` in place of the one there is: rule 1.
-    pub async fn clone(&self, url: &str, credentials: Option<Credentials>) -> Result<String, String> {
+    pub async fn replace(&self, url: &str, credentials: Option<Credentials>) -> Result<String, String> {
         let place = Place { url: address(url)?.to_string(), credentials, ..Place::default() };
         let mut here = self.here.lock().await;
         self.cloned(&place, true).await?;
@@ -407,7 +407,7 @@ mod confined {
     /// A repository on the server, and a clone of it that is this test's.
     struct Here {
         name: &'static str,
-        clone: Arc<Clone>,
+        clone: Arc<Repository>,
     }
 
     /// Run a shell's `script`, as whoever works on the repository.
@@ -436,9 +436,9 @@ mod confined {
 
     impl Here {
         /// The clone of a container that has just started, the `number`th.
-        fn container(name: &str, number: u32) -> Clone {
+        fn container(name: &str, number: u32) -> Repository {
             let database = format!("{}/clone_{}", std::env::var("GIT_EXPLORER_TEST_POSTGRES").expect("a Postgres"), name.replace('/', "_"));
-            Clone::at(PathBuf::from(format!("/clones/{name}/{number}")), database)
+            Repository::at(PathBuf::from(format!("/clones/{name}/{number}")), database)
         }
 
         fn url(&self) -> String {
@@ -460,7 +460,7 @@ mod confined {
         }
     }
 
-    async fn git(clone: &Clone, arguments: &[&str]) -> Result<String, String> {
+    async fn git(clone: &Repository, arguments: &[&str]) -> Result<String, String> {
         clone.git(&arguments.iter().map(|argument| argument.to_string()).collect::<Vec<_>>()).await
     }
 
@@ -468,7 +468,7 @@ mod confined {
     async fn it_is_explored_and_not_changed() {
         let Some(here) = fresh("explored").await else { return };
         assert!(here.git(&["log"]).await.expect_err("none").contains("clone_repository"));
-        let said = here.clone.clone(&here.url(), None).await.expect("cloned");
+        let said = here.clone.replace(&here.url(), None).await.expect("cloned");
         assert!(said.contains("on the branch main, at") && said.ends_with("second"), "{said}");
         let whole = here.whole();
         for (arguments, has) in [
@@ -548,7 +548,7 @@ mod confined {
     }
 
     /// All there is to see of where a clone is.
-    async fn seen(clone: &Clone) -> String {
+    async fn seen(clone: &Repository) -> String {
         let mut seen = Vec::new();
         for arguments in [&["for-each-ref"][..], &["status"], &["branch", "-avv"], &["log", "--all", "--format=%H %d"], &["rev-parse", "--symbolic-full-name", "HEAD"], &["rev-parse", "HEAD", "@{-1}"]] {
             seen.push(git(clone, arguments).await.expect("read"));
@@ -560,7 +560,7 @@ mod confined {
     async fn it_is_where_it_was_in_another_container() {
         let Some(here) = fresh("returned").await else { return };
         let prune = "git -C /srv/git/returned reflog expire --expire=now --all; git -C /srv/git/returned gc -q --prune=now";
-        here.clone.clone(&here.url(), None).await.expect("cloned");
+        here.clone.replace(&here.url(), None).await.expect("cloned");
         here.git(&["switch", "feature"]).await.expect("switched");
         let seen_before = seen(&here.clone).await;
         // The remote goes on, and none of that is seen until it is pulled: a
@@ -598,14 +598,14 @@ mod confined {
     #[tokio::test(flavor = "multi_thread")]
     async fn it_is_cloned_again_only_for_what_needs_it() {
         let Some(here) = fresh("needed").await else { return };
-        here.clone.clone(&here.url(), None).await.expect("cloned");
+        here.clone.replace(&here.url(), None).await.expect("cloned");
         sh("mv /srv/git/needed /srv/git/away");
         let second = Here::container(here.name, 1);
         // What is refused, and another clone, do not need it.
         assert!(git(&second, &["commit"]).await.expect_err("refused").contains("not run here"));
         assert!(git(&second, &["log"]).await.expect_err("away").contains("is to be cloned again"));
         let Some(other) = fresh("instead").await else { return };
-        second.clone(&other.url(), None).await.expect("cloned");
+        second.replace(&other.url(), None).await.expect("cloned");
         sh("rm -rf /srv/git/away");
         assert!(git(&Here::container(here.name, 2), &["remote", "-v"]).await.expect("read").contains("/instead"));
     }
@@ -613,7 +613,7 @@ mod confined {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pull_moves_the_branches_to_the_remotes() {
         let Some(here) = fresh("fetched").await else { return };
-        here.clone.clone(&here.url(), None).await.expect("cloned");
+        here.clone.replace(&here.url(), None).await.expect("cloned");
         here.git(&["switch", "feature"]).await.expect("switched");
         here.git(&["switch", "main"]).await.expect("switched");
         let said = here.clone.pull().await.expect("fetched");
@@ -638,11 +638,11 @@ mod confined {
         let Some(here) = fresh("private/one").await else { return };
         let Some(other) = fresh("other").await else { return };
         let credentials = |password: &str| Some(Credentials { username: "me".into(), password: password.into() });
-        let why = here.clone.clone(&here.url(), None).await.expect_err("private");
+        let why = here.clone.replace(&here.url(), None).await.expect_err("private");
         assert!(why.contains("give `credentials`"), "{why}");
-        let why = here.clone.clone(&here.url(), credentials("wrong")).await.expect_err("refused");
+        let why = here.clone.replace(&here.url(), credentials("wrong")).await.expect_err("refused");
         assert!(!why.contains("wrong") && !why.contains("bWU6"), "{why}");
-        here.clone.clone(&here.url(), credentials("hunter2")).await.expect("cloned");
+        here.clone.replace(&here.url(), credentials("hunter2")).await.expect("cloned");
         // Nothing an agent reads, or git does, has them.
         assert_eq!(sh("grep -rlE 'hunter2|bWU6' /clones || true"), "");
         assert!(here.git(&["var", "-l"]).await.is_ok_and(|said| !said.contains("bWU6") && !said.contains("extraheader")));
@@ -651,17 +651,17 @@ mod confined {
         assert!(git(&second, &["log", "-1"]).await.expect("read").contains("second"));
         second.pull().await.expect("fetched");
         // One that cannot be cloned takes no place, and one that can does.
-        assert!(second.clone("https://localhost:8443/absent", None).await.is_err());
+        assert!(second.replace("https://localhost:8443/absent", None).await.is_err());
         assert!(git(&second, &["remote", "-v"]).await.expect("read").contains("private/one"));
-        second.clone(&other.url(), None).await.expect("cloned");
+        second.replace(&other.url(), None).await.expect("cloned");
         assert!(git(&Here::container(here.name, 2), &["remote", "-v"]).await.expect("read").contains("/other"));
         // One that has moved is followed, but not with a password.
-        second.clone("https://localhost:8443/moved/other", None).await.expect("followed");
-        let why = second.clone("https://localhost:8443/moved/private/one", credentials("hunter2")).await.expect_err("not followed");
+        second.replace("https://localhost:8443/moved/other", None).await.expect("followed");
+        let why = second.replace("https://localhost:8443/moved/private/one", credentials("hunter2")).await.expect_err("not followed");
         println!("moved: {why}");
         // One with no commits.
         sh("rm -rf /srv/git/empty; git init -q --bare -b main /srv/git/empty");
-        let said = second.clone("https://localhost:8443/empty", None).await.expect("cloned");
+        let said = second.replace("https://localhost:8443/empty", None).await.expect("cloned");
         assert!(said.ends_with("on the branch main, which has no commits."), "{said}");
         let third = Here::container(here.name, 3);
         assert!(git(&third, &["status"]).await.expect("read").contains("No commits yet"));
@@ -673,10 +673,10 @@ mod confined {
     #[tokio::test(flavor = "multi_thread")]
     async fn what_is_cut_short_is_made_again() {
         let Some(here) = fresh("cut").await else { return };
-        here.clone.clone(&here.url(), None).await.expect("cloned");
+        here.clone.replace(&here.url(), None).await.expect("cloned");
         let clone = here.clone.clone();
         let began = Instant::now();
-        let call = tokio::spawn(async move { clone.clone("https://localhost:8443/slow/cut", None).await });
+        let call = tokio::spawn(async move { clone.replace("https://localhost:8443/slow/cut", None).await });
         tokio::time::sleep(Duration::from_millis(700)).await;
         call.abort();
         // The one before is there still.
@@ -768,7 +768,7 @@ print("held")
     #[tokio::test(flavor = "multi_thread")]
     async fn nothing_gets_out() {
         let Some(here) = fresh("held").await else { return };
-        here.clone.clone(&here.url(), None).await.expect("cloned");
+        here.clone.replace(&here.url(), None).await.expect("cloned");
         sh("echo secret > /clones/beside");
         let now = here.clone.now();
         let python = PathBuf::from(sh("readlink -f /usr/bin/python3"));

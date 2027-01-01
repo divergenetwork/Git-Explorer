@@ -18,11 +18,11 @@
 //! and a program that is not listening then has failed to start. So the
 //! program listens before anything else.
 
-mod clone;
 mod command;
 mod confine;
 mod mcp;
 mod register;
+mod repository;
 mod run;
 mod store;
 
@@ -90,7 +90,7 @@ fn schema() {
 
 /// The server, for the container's life, bound on the loopback.
 async fn serve() {
-    let repository = Arc::new(clone::Clone::default());
+    let repository = Arc::new(repository::Repository::default());
     // No MCP session ends for being idle, and none for being slow to begin:
     // the proxy keeps one session for as long as it needs it.
     let mut sessions = LocalSessionManager::default();

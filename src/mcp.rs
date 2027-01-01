@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::NAME;
-use crate::clone::Clone as Repository;
+use crate::repository::Repository;
 use crate::store;
 
 /// Every tool's name, in the order they are listed.
@@ -80,7 +80,7 @@ async fn called(repository: &Repository, name: &str, arguments: JsonObject) -> R
     match name {
         "clone_repository" => {
             let asked: Cloned = parameters(arguments)?;
-            repository.clone(&asked.url, asked.credentials.map(|Credentials { username, password }| store::Credentials { username, password })).await
+            repository.replace(&asked.url, asked.credentials.map(|Credentials { username, password }| store::Credentials { username, password })).await
         }
         "pull_repository" => {
             let Nothing {} = parameters(arguments)?;
